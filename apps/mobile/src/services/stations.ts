@@ -9,6 +9,7 @@ type StationFuelRow = { station_id: string; fuel_types: Relation<{ code: string 
 type StationImportSourceRow = { station_id: string; provider: 'ANP'; coordinate_reviewed: boolean }
 type NearbyRow = { id: string; name: string; brand: string | null; latitude: number; longitude: number; address: string | null; distance_m: number; status: 'pending' | 'verified' }
 type CommunityPriceRow = { station_id: string; fuel_code: string; price: number; confidence: number; reports: number; confirmations: number; disagreements: number; updated_at: string; submission_id: string | null }
+type AnpPriceRow = { station_id: string; fuel_code: string; price: number; observed_on: string; source_url: string }
 export type MapCenter = { latitude: number; longitude: number }
 export type MapBounds = { north: number; south: number; east: number; west: number }
 
@@ -51,19 +52,22 @@ export async function loadStationById(stationId: string): Promise<Station> {
 async function hydrateStations(client: NonNullable<typeof supabase>, nearby: NearbyRow[]): Promise<Station[]> {
   const stationIds = nearby.map((station) => station.id)
   if (!stationIds.length) return []
-  const [priceResult, serviceResult, fuelResult, sourceResult] = await Promise.all([
+  const [priceResult, anpPriceResult, serviceResult, fuelResult, sourceResult] = await Promise.all([
     client.rpc('community_prices_for_stations', { target_station_ids: stationIds }),
+    client.rpc('anp_prices_for_stations', { target_station_ids: stationIds }),
     client.from('station_services').select('station_id,services(code,name)').in('station_id', stationIds).eq('status', 'confirmed'),
     client.from('station_fuels').select('station_id,fuel_types(code)').in('station_id', stationIds),
     client.from('station_import_sources').select('station_id,provider,coordinate_reviewed').in('station_id', stationIds),
   ])
   if (priceResult.error) throw priceResult.error
+  if (anpPriceResult.error && !['42883', 'PGRST202'].includes(anpPriceResult.error.code)) throw anpPriceResult.error
   if (serviceResult.error) throw serviceResult.error
   if (fuelResult.error) throw fuelResult.error
   // Older environments have no ANP provenance table yet; keep community search usable.
   if (sourceResult.error && !['42P01', 'PGRST205'].includes(sourceResult.error.code)) throw sourceResult.error
 
   const communityPrices = (priceResult.data ?? []) as CommunityPriceRow[]
+  const anpPrices = (anpPriceResult.data ?? []) as AnpPriceRow[]
 
   const services = new Map<string, { names: string[]; codes: string[]; electric: boolean }>()
   for (const row of (serviceResult.data ?? []) as ServiceRow[]) {
@@ -97,6 +101,17 @@ async function hydrateStations(client: NonNullable<typeof supabase>, nearby: Nea
         updatedAt: item.updated_at,
         submissionId: item.submission_id ?? undefined,
         stale: !item.submission_id || isPriceStale(item.updated_at),
+        source: 'community',
+      }
+    }
+    for (const item of anpPrices) {
+      if (item.station_id !== row.id) continue
+      const updatedAt = new Date(`${item.observed_on}T12:00:00-03:00`).toISOString()
+      const current = prices[item.fuel_code]
+      if (current?.updatedAt && new Date(current.updatedAt).getTime() >= new Date(updatedAt).getTime()) continue
+      prices[item.fuel_code] = {
+        value: Number(item.price), confidence: 0, reports: 0, confirmations: 0,
+        disagreements: 0, updatedAt, stale: isPriceStale(updatedAt), source: 'ANP',
       }
     }
     const source = importedSources.get(row.id)
